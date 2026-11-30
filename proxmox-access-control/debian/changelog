@@ -1,3 +1,21 @@
+rust-proxmox-access-control (1.4.2-1) trixie; urgency=medium
+
+  * acl: add AclTree::lookup_privs_on_walk to evaluate privileges along an
+    ordered walk of ACL nodes, for objects inheriting from containers outside
+    their own ACL path. Role precedence, propagation, the configured superuser
+    and token owner limits apply as for ordinary path lookups. Add
+    AclTree::node and CachedUserInfo::acl_tree so a walk can be built from one
+    snapshot.
+
+  * api: acl: add init_with_acl_write_guard (api feature) so products can
+    guard ACL updates. The guard gets the caller, path and kind of the update
+    after the caller is authorized and before target validation or locking
+    the ACL file, and may return a value, typically a lock guard, that is
+    held until the update finishes, for example to serialize grants on an
+    object with its removal.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 01 Dec 2026 00:52:07 +0100
+
 rust-proxmox-access-control (1.4.1-1) trixie; urgency=medium
 
   * api: tokens: restrict creating, updating, and deleting API tokens of a
