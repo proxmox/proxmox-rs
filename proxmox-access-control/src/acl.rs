@@ -206,7 +206,9 @@ impl AclTree {
         self.get_node_mut(&path)
     }
 
-    fn get_node(&self, path: &[&str]) -> Option<&AclTreeNode> {
+    /// Look up the exact node, splitting each component on `/` as in [`Self::roles`]. An empty
+    /// slice selects the root; a missing component returns `None`, not the closest ancestor.
+    pub fn node(&self, path: &[&str]) -> Option<&AclTreeNode> {
         self.path_walk(path)
             .find_map(|(node, leaf)| leaf.then_some(node))
     }
@@ -404,7 +406,7 @@ impl AclTree {
     pub fn get_child_paths(&self, auth_id: &Authid, path: &[&str]) -> Result<Vec<String>, Error> {
         let mut res = Vec::new();
 
-        if let Some(node) = self.get_node(path) {
+        if let Some(node) = self.node(path) {
             let path = path.join("/");
             node.get_child_paths(path, auth_id, &mut res)?;
         }
@@ -434,6 +436,41 @@ impl AclTree {
 
     pub fn lookup_privs_details(&self, auth_id: &Authid, path: &[&str]) -> (u64, u64) {
         Self::privs_on_walk(auth_id, self.path_walk(path))
+    }
+
+    /// Evaluate privileges along a product-defined inheritance path in one ACL tree snapshot.
+    ///
+    /// Supply every applicable ancestor, from outermost to innermost, including the root and every
+    /// existing intermediate node of the object's own ACL path. Include each node only once,
+    /// counting `object` as well. A more specific role map replaces the previous one: skipping a
+    /// node or repeating it out of order can discard a restriction. Only `object` contributes
+    /// non-propagating roles. Pass `None` if the object has no ACL node, or to query an unspecified
+    /// child with its parent included in `ancestors`.
+    ///
+    /// The first mask contains the effective privileges; the second contains only the propagating
+    /// privileges from the selected roles. It is not the effective mask of a child, which can
+    /// inherit from an earlier ancestor instead. Token masks are limited by the corresponding
+    /// owner masks. An empty walk returns `(0, 0)`, except that a superuser with a configured
+    /// admin role gets its admin mask for both masks regardless of the walk.
+    pub fn lookup_privs_on_walk<'a>(
+        auth_id: &Authid,
+        ancestors: impl IntoIterator<Item = &'a AclTreeNode, IntoIter: Clone>,
+        object: Option<&'a AclTreeNode>,
+    ) -> (u64, u64) {
+        let walk = ancestors
+            .into_iter()
+            .map(|node| (node, false))
+            .chain(object.map(|node| (node, true)));
+        #[cfg(debug_assertions)]
+        {
+            let mut seen = std::collections::HashSet::new();
+            debug_assert!(
+                walk.clone()
+                    .all(|(node, _)| seen.insert(std::ptr::from_ref(node))),
+                "duplicate ACL node"
+            );
+        }
+        Self::privs_on_walk(auth_id, walk)
     }
 
     fn privs_on_walk<'a>(
@@ -736,7 +773,8 @@ mod impl_feature {
 
 /// Check an evaluated privilege mask, reporting missing permissions on the queried path.
 /// If `partial` is set, any required privilege suffices; otherwise all are required.
-fn check_privs_mask(
+/// Check before disclosing whether the object exists.
+pub fn check_privs_mask(
     privs: u64,
     path: &[&str],
     required_privs: u64,
@@ -794,6 +832,10 @@ mod test {
             unreachable!("acl tests don't need privileges")
         }
 
+        fn is_superuser(&self, auth_id: &Authid) -> bool {
+            !auth_id.is_token() && auth_id.user() == "root@pam"
+        }
+
         fn role_no_access(&self) -> Option<&'static str> {
             Some("NoAccess")
         }
@@ -808,7 +850,7 @@ mod test {
         let config = ACL_CONFIG.get_or_init(|| {
             let mut roles = HashMap::new();
             roles.insert("NoAccess", (0, "comment"));
-            roles.insert("Admin", (u64::MAX, "comment"));
+            roles.insert("Admin", (14, "comment"));
             roles.insert("DatastoreBackup", (4, "comment"));
             roles.insert("DatastoreReader", (8, "comment"));
 
@@ -969,6 +1011,90 @@ mod test {
         check_roles(&tree, &user1, "/storage", "NoAccess");
 
         Ok(())
+    }
+
+    #[test]
+    fn ordinary_walk() -> Result<(), Error> {
+        setup_acl_tree_config();
+        let user = "user@pbs".parse()?;
+        let tree = AclTree::from_raw(
+            "acl:0:/:user@pbs:Admin\n\
+             acl:1:/a:user@pbs:DatastoreReader\n\
+             acl:0:/a/b:user@pbs:DatastoreBackup",
+        )?;
+        let root = tree.node(&[]).unwrap();
+        let a = tree.node(&["a"]).unwrap();
+        let b = tree.node(&["a/b"]).unwrap();
+        for (path, ancestors, expected) in [
+            (vec![], vec![], (14, 0)),
+            (vec!["missing"], vec![root], (0, 0)),
+            (vec!["a", "b"], vec![root, a], (4, 0)),
+            (vec!["a", "b/missing"], vec![root, a, b], (8, 8)),
+        ] {
+            assert_eq!(tree.lookup_privs_details(&user, &path), expected);
+            assert_eq!(
+                AclTree::lookup_privs_on_walk(&user, ancestors, tree.node(&path)),
+                expected
+            );
+        }
+        assert_eq!(AclTree::lookup_privs_on_walk(&user, [], None), (0, 0));
+        assert_eq!(
+            AclTree::lookup_privs_on_walk(&"root@pam".parse()?, [], None),
+            (14, 14)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_anchors() -> Result<(), Error> {
+        setup_acl_tree_config();
+        let user = "user@pbs".parse()?;
+        let tree = AclTree::from_raw(
+            "acl:1:/a:user@pbs:Admin\n\
+             acl:1:/b:user@pbs:NoAccess\n\
+             acl:0:/c:user@pbs:DatastoreReader",
+        )?;
+        let nodes = &tree.root.children;
+        let ancestors = [&tree.root, &nodes["a"], &nodes["b"]];
+        assert_eq!(
+            AclTree::lookup_privs_on_walk(&user, ancestors, Some(&nodes["c"])),
+            (8, 0)
+        );
+        let child = ancestors.into_iter().chain([&nodes["c"]]);
+        assert_eq!(AclTree::lookup_privs_on_walk(&user, child, None), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn walk_limits_tokens_to_their_owner() -> Result<(), Error> {
+        setup_acl_tree_config();
+        let tree = AclTree::from_raw(
+            "acl:1:/a:user@pbs!key,root@pam!key:Admin\n\
+             acl:0:/b:user@pbs:DatastoreBackup\n\
+             acl:1:/b:user@pbs:DatastoreReader\n\
+             acl:0:/b:root@pam!key:DatastoreBackup",
+        )?;
+        let ancestors = [&tree.root, &tree.root.children["a"]];
+        let object = tree.node(&["b"]);
+        for (id, expected) in [
+            ("root@pam", (14, 14)),
+            ("root@pam!key", (4, 0)),
+            ("user@pbs!key", (12, 8)),
+        ] {
+            assert_eq!(
+                AclTree::lookup_privs_on_walk(&id.parse()?, ancestors, object),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "duplicate ACL node")]
+    fn repeated_object() {
+        let tree = AclTree::new();
+        AclTree::lookup_privs_on_walk(&"user@pbs".parse().unwrap(), [&tree.root], Some(&tree.root));
     }
 
     #[test]

@@ -72,6 +72,11 @@ impl CachedUserInfo {
         Ok(config)
     }
 
+    /// Borrow the ACL tree used for permission checks by this snapshot.
+    pub fn acl_tree(&self) -> &AclTree {
+        &self.acl_tree
+    }
+
     pub fn is_superuser(&self, auth_id: &Authid) -> bool {
         access_conf().is_superuser(auth_id)
     }
