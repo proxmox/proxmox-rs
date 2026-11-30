@@ -207,13 +207,8 @@ impl AclTree {
     }
 
     fn get_node(&self, path: &[&str]) -> Option<&AclTreeNode> {
-        let mut node = &self.root;
-        for outer in path {
-            for comp in outer.split('/') {
-                node = node.children.get(comp)?;
-            }
-        }
-        Some(node)
+        self.path_walk(path)
+            .find_map(|(node, leaf)| leaf.then_some(node))
     }
 
     fn get_node_mut(&mut self, path: &[&str]) -> Option<&mut AclTreeNode> {
@@ -366,6 +361,20 @@ impl AclTree {
         Ok(tree)
     }
 
+    fn path_walk<'a>(
+        &'a self,
+        path: &[&str],
+    ) -> impl Iterator<Item = (&'a AclTreeNode, bool)> + Clone {
+        let mut components = path.iter().flat_map(|part| part.split('/'));
+        let mut next = Some(&self.root);
+        std::iter::from_fn(move || {
+            let node = next.take()?;
+            let component = components.next();
+            next = component.and_then(|name| node.children.get(name));
+            Some((node, component.is_none()))
+        })
+    }
+
     /// Returns a map of role name and propagation status for a given `auth_id` and `path`.
     ///
     /// This will collect role mappings according to the following algorithm:
@@ -375,33 +384,21 @@ impl AclTree {
     ///   -- user/token is more specific than group at each level
     ///   -- roles lower in the tree are more specific than those higher up along the path
     pub fn roles(&self, auth_id: &Authid, path: &[&str]) -> HashMap<String, bool> {
-        let mut node = &self.root;
-        let mut role_map = node.extract_roles(auth_id, path.is_empty());
+        Self::roles_on_walk(auth_id, self.path_walk(path))
+    }
 
-        let mut comp_iter = path.iter().peekable();
-
-        while let Some(comp) = comp_iter.next() {
-            let last_comp = comp_iter.peek().is_none();
-
-            let mut sub_comp_iter = comp.split('/').peekable();
-
-            while let Some(sub_comp) = sub_comp_iter.next() {
-                let last_sub_comp = last_comp && sub_comp_iter.peek().is_none();
-
-                node = match node.children.get(sub_comp) {
-                    Some(n) => n,
-                    None => return role_map, // path not found
-                };
-
-                let new_map = node.extract_roles(auth_id, last_sub_comp);
-                if !new_map.is_empty() {
-                    // overwrite previous mappings
-                    role_map = new_map;
-                }
+    fn roles_on_walk<'a>(
+        auth_id: &Authid,
+        walk: impl Iterator<Item = (&'a AclTreeNode, bool)>,
+    ) -> HashMap<String, bool> {
+        let mut roles = HashMap::new();
+        for (node, leaf) in walk {
+            let local = node.extract_roles(auth_id, leaf);
+            if !local.is_empty() {
+                roles = local;
             }
         }
-
-        role_map
+        roles
     }
 
     pub fn get_child_paths(&self, auth_id: &Authid, path: &[&str]) -> Result<Vec<String>, Error> {
@@ -422,27 +419,12 @@ impl AclTree {
         required_privs: u64,
         partial: bool,
     ) -> Result<(), Error> {
-        let privs = self.lookup_privs(auth_id, path);
-        let allowed = if partial {
-            (privs & required_privs) != 0
-        } else {
-            (privs & required_privs) == required_privs
-        };
-        if !allowed {
-            // printing the path doesn't leak any information as long as we
-            // always check privilege before resource existence
-            let priv_names = privs_to_priv_names(required_privs);
-            let priv_names = if partial {
-                priv_names.join("|")
-            } else {
-                priv_names.join("&")
-            };
-            bail!(
-                "missing permissions '{priv_names}' on '/{}'",
-                path.join("/")
-            );
-        }
-        Ok(())
+        check_privs_mask(
+            self.lookup_privs(auth_id, path),
+            path,
+            required_privs,
+            partial,
+        )
     }
 
     pub fn lookup_privs(&self, auth_id: &Authid, path: &[&str]) -> u64 {
@@ -451,20 +433,30 @@ impl AclTree {
     }
 
     pub fn lookup_privs_details(&self, auth_id: &Authid, path: &[&str]) -> (u64, u64) {
-        if access_conf().is_superuser(auth_id) {
-            let acm_config = access_conf();
-            if let Some(admin) = acm_config.role_admin() {
-                if let Some((admin, _)) = acm_config.roles().get(admin) {
-                    return (*admin, *admin);
-                }
-            }
+        Self::privs_on_walk(auth_id, self.path_walk(path))
+    }
+
+    fn privs_on_walk<'a>(
+        auth_id: &Authid,
+        walk: impl Iterator<Item = (&'a AclTreeNode, bool)> + Clone,
+    ) -> (u64, u64) {
+        let config = access_conf();
+        if config.is_superuser(auth_id)
+            && let Some(admin) = config.role_admin()
+            && let Some((mask, _)) = config.roles().get(admin)
+        {
+            return (*mask, *mask);
         }
 
-        let roles = self.roles(auth_id, path);
+        let owner = auth_id.is_token().then(|| {
+            let user = Authid::from(auth_id.user().clone());
+            Self::privs_on_walk(&user, walk.clone())
+        });
+        let roles = Self::roles_on_walk(auth_id, walk);
         let mut privs: u64 = 0;
         let mut propagated_privs: u64 = 0;
         for (role, propagate) in roles {
-            if let Some((role_privs, _)) = access_conf().roles().get(role.as_str()) {
+            if let Some((role_privs, _)) = config.roles().get(role.as_str()) {
                 if propagate {
                     propagated_privs |= role_privs;
                 }
@@ -472,15 +464,10 @@ impl AclTree {
             }
         }
 
-        if auth_id.is_token() {
-            // limit privs to that of owning user
-            let user_auth_id = Authid::from(auth_id.user().clone());
-            let (owner_privs, owner_propagated_privs) =
-                self.lookup_privs_details(&user_auth_id, path);
-            privs &= owner_privs;
-            propagated_privs &= owner_propagated_privs;
+        if let Some((limit, propagated_limit)) = owner {
+            privs &= limit;
+            propagated_privs &= propagated_limit;
         }
-
         (privs, propagated_privs)
     }
 
@@ -745,6 +732,29 @@ mod impl_feature {
 
         Ok(())
     }
+}
+
+/// Check an evaluated privilege mask, reporting missing permissions on the queried path.
+/// If `partial` is set, any required privilege suffices; otherwise all are required.
+fn check_privs_mask(
+    privs: u64,
+    path: &[&str],
+    required_privs: u64,
+    partial: bool,
+) -> Result<(), Error> {
+    let allowed = if partial {
+        (privs & required_privs) != 0
+    } else {
+        (privs & required_privs) == required_privs
+    };
+    if !allowed {
+        let priv_names = privs_to_priv_names(required_privs).join(if partial { "|" } else { "&" });
+        bail!(
+            "missing permissions '{priv_names}' on '/{}'",
+            path.join("/")
+        );
+    }
+    Ok(())
 }
 
 fn privs_to_priv_names(privs: u64) -> Vec<&'static str> {
