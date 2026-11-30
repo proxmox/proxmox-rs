@@ -209,6 +209,15 @@ pub fn update_acl(
         }
     }
 
+    let _product_guard = match crate::init::impl_feature::acl_write_guard() {
+        Some(guard) => guard(&crate::init::AclUpdate {
+            caller: &current_auth_id,
+            path: &path,
+            delete,
+        })?,
+        None => None,
+    };
+
     if let Some(auth_id) = &auth_id {
         // only allow deleting non-existing auth id's, not adding them
         if !delete {

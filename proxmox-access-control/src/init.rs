@@ -131,6 +131,8 @@ pub(crate) fn access_conf() -> &'static dyn AccessControlConfig {
 
 #[cfg(feature = "impl")]
 pub use impl_feature::init;
+#[cfg(feature = "api")]
+pub use impl_feature::{AclUpdate, AclWriteGuardFn, init_with_acl_write_guard};
 
 #[cfg(feature = "impl")]
 pub(crate) mod impl_feature {
@@ -141,24 +143,95 @@ pub(crate) mod impl_feature {
 
     use crate::init::{AccessControlConfig, init_access_config};
 
-    static ACCESS_CONF_DIR: OnceLock<PathBuf> = OnceLock::new();
+    #[cfg(feature = "api")]
+    use proxmox_auth_api::types::Authid;
+
+    /// An ACL update as seen by a product guard, see [`AclWriteGuardFn`].
+    #[cfg(feature = "api")]
+    #[non_exhaustive]
+    pub struct AclUpdate<'a> {
+        /// The authenticated caller, already allowed to make this kind of update.
+        pub caller: &'a Authid,
+        /// The requested ACL path. It is not validated yet, and on delete it may name an object
+        /// that no longer exists.
+        pub path: &'a str,
+        /// Whether the update removes an entry.
+        pub delete: bool,
+    }
+
+    /// Check a product constraint on an ACL update, for example for a path that refers to an
+    /// object in another configuration file.
+    ///
+    /// The ACL update calls the guard after the caller's permission check, before recipient and
+    /// path validation, locking the ACL file and the digest check. A returned value, typically a
+    /// lock guard of the product's configuration, is held until the update returns, including on
+    /// error. The guard must not lock the ACL file itself, and product code must never take the
+    /// lock it returns while holding the ACL lock. An error that is not an `HttpError` is reported
+    /// as HTTP 400.
+    #[cfg(feature = "api")]
+    pub type AclWriteGuardFn =
+        fn(update: &AclUpdate<'_>) -> Result<Option<Box<dyn std::any::Any + Send>>, Error>;
+
+    struct ServerConfig {
+        dir: PathBuf,
+        #[cfg(feature = "api")]
+        guard: Option<AclWriteGuardFn>,
+    }
+
+    static SERVER_CONFIG: OnceLock<ServerConfig> = OnceLock::new();
 
     pub fn init<P: AsRef<Path>>(
         acm_config: &'static dyn AccessControlConfig,
         config_dir: P,
     ) -> Result<(), Error> {
-        init_access_config(acm_config)?;
-        init_access_config_dir(config_dir)
+        init_server(
+            acm_config,
+            ServerConfig {
+                dir: config_dir.as_ref().to_owned(),
+                #[cfg(feature = "api")]
+                guard: None,
+            },
+        )
     }
 
-    pub(crate) fn init_access_config_dir<P: AsRef<Path>>(config_dir: P) -> Result<(), Error> {
-        ACCESS_CONF_DIR
-            .set(config_dir.as_ref().to_owned())
+    /// Initialize server access control with an additional constraint on updates via the ACL API.
+    /// Use this instead of [`init`] in every process that dispatches the ACL PUT handler.
+    #[cfg(feature = "api")]
+    pub fn init_with_acl_write_guard<P: AsRef<Path>>(
+        acm_config: &'static dyn AccessControlConfig,
+        config_dir: P,
+        guard: AclWriteGuardFn,
+    ) -> Result<(), Error> {
+        init_server(
+            acm_config,
+            ServerConfig {
+                dir: config_dir.as_ref().to_owned(),
+                guard: Some(guard),
+            },
+        )
+    }
+
+    fn init_server(
+        acm_config: &'static dyn AccessControlConfig,
+        config: ServerConfig,
+    ) -> Result<(), Error> {
+        init_access_config(acm_config)?;
+        SERVER_CONFIG
+            .set(config)
             .map_err(|_e| format_err!("cannot initialize acl tree config twice!"))
     }
 
-    fn conf_dir() -> &'static PathBuf {
-        ACCESS_CONF_DIR
+    #[cfg(feature = "api")]
+    pub(crate) fn acl_write_guard() -> Option<AclWriteGuardFn> {
+        server_config().guard
+    }
+
+    fn conf_dir() -> &'static Path {
+        &server_config().dir
+    }
+
+    fn server_config() -> &'static ServerConfig {
+        SERVER_CONFIG
             .get()
             .expect("please initialize acm config dir before using it!")
     }
